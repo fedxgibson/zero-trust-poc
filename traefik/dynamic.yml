@@ -1,0 +1,95 @@
+# Configuración dinámica de Traefik: rutas, servicios y la cadena de
+# middlewares que implementa "never trust, always verify" en cada request.
+#
+# Cadena para rutas protegidas:
+#   request -> oauth2-forwardauth (¿quién sos? / PDP de sesión)
+#           -> opa-forwardauth    (¿tenés permiso para ESTO? / PDP de política)
+#           -> backend
+#
+# Cada hop es independiente y reemplazable: podés cambiar Keycloak por otro
+# IdP, u OPA por otro PDP, sin tocar los demás componentes.
+
+http:
+  routers:
+    keycloak:
+      rule: "Host(`auth.localhost`)"
+      entryPoints: [web]
+      service: keycloak
+      # Sin middlewares: el IdP tiene que ser alcanzable para poder autenticar.
+
+    oauth2-callback:
+      rule: "Host(`app.localhost`) && PathPrefix(`/oauth2/`)"
+      entryPoints: [web]
+      service: oauth2-proxy
+      # Sin middlewares: acá es donde ocurre el login/callback OIDC.
+
+    app-public:
+      rule: "Host(`app.localhost`) && PathPrefix(`/public`)"
+      entryPoints: [web]
+      service: app-public
+      middlewares:
+        - oauth2-errors
+        - oauth2-forwardauth
+        - opa-forwardauth
+
+    app-sensitive:
+      rule: "Host(`app.localhost`) && PathPrefix(`/sensitive`)"
+      entryPoints: [web]
+      service: app-sensitive
+      middlewares:
+        - oauth2-errors
+        - oauth2-forwardauth
+        - opa-forwardauth
+
+  middlewares:
+    # /oauth2/auth (usado por oauth2-forwardauth) responde 401 cuando no hay
+    # sesión válida -- es el patrón estándar de "auth_request", pensado para
+    # que el proxy lo intercepte y dispare el login, no para mostrárselo tal
+    # cual al usuario. Este middleware hace esa traducción: pide la página de
+    # inicio de sesión y reescribe el status a 302 (statusRewrites) para que
+    # el browser siga la redirección solo; sin esto, un Location junto a un
+    # 401 no se sigue automáticamente (no es un código de redirección).
+    # Sólo se intercepta 401 (falta de sesión): un 403 de OPA es "estás
+    # logueado pero no autorizado" y debe mostrarse tal cual, no reenviar de
+    # nuevo al login.
+    oauth2-errors:
+      errors:
+        status: ["401"]
+        service: oauth2-proxy
+        query: "/oauth2/start?rd={url}"
+        statusRewrites:
+          "401": 302
+
+    oauth2-forwardauth:
+      forwardAuth:
+        address: "http://oauth2-proxy:4180/oauth2/auth"
+        authResponseHeaders:
+          - "X-Auth-Request-User"
+          - "X-Auth-Request-Email"
+          - "X-Auth-Request-Preferred-Username"
+          - "X-Auth-Request-Groups"
+
+    opa-forwardauth:
+      forwardAuth:
+        address: "http://opa-gateway:4181/authorize"
+
+  services:
+    keycloak:
+      loadBalancer:
+        servers:
+          - url: "http://keycloak:8080"
+
+    oauth2-proxy:
+      loadBalancer:
+        servers:
+          - url: "http://oauth2-proxy:4180"
+
+    app-public:
+      loadBalancer:
+        servers:
+          - url: "http://app-public:80"
+
+    app-sensitive:
+      loadBalancer:
+        servers:
+          - url: "http://app-sensitive:80"

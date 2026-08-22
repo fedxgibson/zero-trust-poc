@@ -1,0 +1,147 @@
+networks:
+  ztna:
+    driver: bridge
+
+services:
+  # ---------------------------------------------------------------------
+  # PEP — único punto de entrada. Todo el tráfico, incluido el este-oeste
+  # entre contenedores (ver los aliases más abajo), pasa por acá.
+  # ---------------------------------------------------------------------
+  traefik:
+    image: traefik:v3.7
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "8081:8080" # dashboard, PoC only
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+    networks:
+      ztna:
+        aliases:
+          # Cualquier contenedor de la red que resuelva estos hostnames
+          # llega a Traefik, no directo al backend. Así incluso el tráfico
+          # interno (p. ej. oauth2-proxy -> Keycloak) atraviesa el PEP,
+          # igual que el tráfico del navegador.
+          - app.localhost
+          - auth.localhost
+    # Sin depends_on hacia los backends a propósito: Traefik sirve config
+    # estática y devuelve 502 hasta que un backend esté listo, lo cual es
+    # un comportamiento razonable de un PEP. Además, oauth2-proxy depende
+    # de que Traefik ya esté arriba (ver su propio depends_on), así que
+    # una dependencia acá en sentido inverso sería un ciclo.
+
+  # ---------------------------------------------------------------------
+  # Plano de identidad — IdP OIDC
+  # ---------------------------------------------------------------------
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    restart: unless-stopped
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USER}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_HOSTNAME: http://auth.localhost
+      KC_HEALTH_ENABLED: "true"
+      KC_HTTP_ENABLED: "true"
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    networks:
+      - ztna
+    healthcheck:
+      # La imagen de Keycloak no trae curl/wget; se prueba el puerto de
+      # management (9000) con el built-in /dev/tcp de bash.
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nhost: localhost\r\nConnection: close\r\n\r\n' >&3 && cat <&3 | grep -q '\"status\": \"UP\"'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  # ---------------------------------------------------------------------
+  # Primer eslabón de la cadena forwardAuth: valida sesión OIDC contra
+  # Keycloak y propaga identidad (usuario/email/grupos) como headers.
+  # ---------------------------------------------------------------------
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.6.0
+    restart: unless-stopped
+    command: --config=/dev/null
+    environment:
+      OAUTH2_PROXY_PROVIDER: keycloak-oidc
+      OAUTH2_PROXY_CLIENT_ID: ${OAUTH2_PROXY_CLIENT_ID}
+      OAUTH2_PROXY_CLIENT_SECRET: ${OAUTH2_PROXY_CLIENT_SECRET}
+      OAUTH2_PROXY_OIDC_ISSUER_URL: http://auth.localhost/realms/zero-trust-poc
+      OAUTH2_PROXY_REDIRECT_URL: http://app.localhost/oauth2/callback
+      OAUTH2_PROXY_OIDC_GROUPS_CLAIM: groups
+      # "groups" NO se pide como scope: el protocolMapper está declarado
+      # directo en el cliente "gateway" (no como client scope de Keycloak),
+      # así que el claim viaja igual en el ID token sin necesidad de
+      # solicitarlo, y pedirlo como scope hace que Keycloak lo rechace
+      # (invalid_scope, porque no existe un client scope con ese nombre).
+      OAUTH2_PROXY_SCOPE: "openid email profile"
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+      OAUTH2_PROXY_WHITELIST_DOMAINS: "app.localhost"
+      OAUTH2_PROXY_UPSTREAMS: "static://200"
+      OAUTH2_PROXY_HTTP_ADDRESS: "0.0.0.0:4180"
+      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_PROXY_COOKIE_SECRET}
+      OAUTH2_PROXY_COOKIE_SECURE: "false" # PoC en HTTP local; en producción, true + TLS
+      OAUTH2_PROXY_COOKIE_SAMESITE: "lax"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_PASS_USER_HEADERS: "true"
+      OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL: "true"
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+    networks:
+      - ztna
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      traefik:
+        # oauth2-proxy resuelve auth.localhost -> Traefik (ver aliases de
+        # red arriba) para hacer OIDC discovery al arrancar. Sin este orden
+        # hay una carrera real: si Traefik todavía no está en la red, el
+        # discovery falla. Se autorecupera solo por "restart:
+        # unless-stopped" (Docker reintenta), pero esto evita el primer
+        # intento fallido.
+        condition: service_started
+
+  # ---------------------------------------------------------------------
+  # PDP — motor de políticas, desacoplado del proxy y del IdP.
+  # ---------------------------------------------------------------------
+  opa:
+    image: openpolicyagent/opa:latest
+    restart: unless-stopped
+    command: ["run", "--server", "--addr=:8181", "--log-level=info", "--watch", "/policies"]
+    volumes:
+      - ./opa/policies:/policies:ro
+    networks:
+      - ztna
+
+  # Adaptador forwardAuth (Traefik) <-> API de decisión (OPA).
+  opa-gateway:
+    build: ./opa-gateway
+    restart: unless-stopped
+    environment:
+      OPA_URL: http://opa:8181/v1/data/authz/allow
+    networks:
+      - ztna
+    depends_on:
+      - opa
+
+  # ---------------------------------------------------------------------
+  # Recursos protegidos de ejemplo, con distinta sensibilidad.
+  # ---------------------------------------------------------------------
+  app-public:
+    image: traefik/whoami:latest
+    restart: unless-stopped
+    networks:
+      - ztna
+
+  app-sensitive:
+    image: traefik/whoami:latest
+    restart: unless-stopped
+    networks:
+      - ztna

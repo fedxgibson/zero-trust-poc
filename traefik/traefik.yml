@@ -1,0 +1,26 @@
+# Configuración estática de Traefik.
+# Traefik es el único punto de entrada (PEP) de toda la arquitectura: nada
+# llega a un backend sin pasar por aquí primero, incluido el tráfico
+# este-oeste entre contenedores (ver los aliases de red en docker-compose.yml).
+
+api:
+  dashboard: true
+  insecure: true # SOLO PoC local. En cualquier otro entorno, exponer detrás de auth propio o desactivar.
+
+entryPoints:
+  web:
+    address: ":80"
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+    watch: true
+  # Deliberadamente NO se usa el provider "docker" con el socket montado:
+  # montar /var/run/docker.sock le da a Traefik control root sobre el host,
+  # lo cual viola el principio de mínimo privilegio que esta arquitectura
+  # busca demostrar. Toda la configuración de ruteo es estática y explícita.
+
+log:
+  level: INFO
+
+accessLog: {}

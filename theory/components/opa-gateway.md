@@ -64,10 +64,21 @@ except (requests.RequestException, ValueError):
 
 If OPA is down, times out, or returns something unexpected, `allowed`
 becomes `False` — never `True`. This is the same *fail closed* principle
-from [00-zero-trust.md](00-zero-trust.md), enforced at the one point in
+from [../00-zero-trust.md](../00-zero-trust.md), enforced at the one point in
 the system where a bug or an outage could otherwise silently turn into
 "let everyone in." A PDP that's unreachable is not the same as a PDP that
 said yes.
+
+## A note on its network identity
+
+`opa-gateway` no longer has its own `networks:`/`ports:` in
+`docker-compose.yml` — it runs with `network_mode: "service:ziti-router-opa-gateway"`,
+sharing a sidecar's network namespace entirely so its outbound calls to
+OPA get transparently routed through an identity-based overlay instead of
+the plain Docker bridge. None of `app.py` above changed for this; only
+its `OPA_URL` environment variable (now `http://opa.internal:8181/...`,
+not `http://opa:8181/...`) and its network wiring did. See
+[openziti.md](openziti.md) for the mechanism.
 
 ## Why a custom service instead of an existing plugin
 

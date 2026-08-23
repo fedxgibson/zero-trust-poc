@@ -30,11 +30,17 @@ NIST 800-207 defines logical components that we separate explicitly in
 
 | NIST concept                          | In this PoC                                        | Doc |
 | -------------------------------------- | --------------------------------------------------- | --- |
-| **Policy Enforcement Point (PEP)**     | Traefik — single entry point, nothing bypasses it   | [traefik.md](traefik.md) |
-| **Policy Decision Point (PDP)**        | Open Policy Agent — decides allow/deny               | [opa.md](opa.md) |
-| **Subject identity**                   | Keycloak — who you are                               | [keycloak.md](keycloak.md) |
-| **Session verification**               | oauth2-proxy — validates that you're authenticated   | [oauth2-proxy.md](oauth2-proxy.md) |
-| **PEP↔PDP adapter**                    | `opa-gateway` (custom)                               | [opa-gateway.md](opa-gateway.md) |
+| **Policy Enforcement Point (PEP)**     | Traefik — single entry point, nothing bypasses it   | [components/traefik.md](components/traefik.md) |
+| **Policy Decision Point (PDP)**        | Open Policy Agent — decides allow/deny               | [components/opa.md](components/opa.md) |
+| **Subject identity**                   | Keycloak — who you are                               | [components/keycloak.md](components/keycloak.md) |
+| **Session verification**               | oauth2-proxy — validates that you're authenticated   | [components/oauth2-proxy.md](components/oauth2-proxy.md) |
+| **PEP↔PDP adapter**                    | `opa-gateway` (custom)                               | [components/opa-gateway.md](components/opa-gateway.md) |
+
+Not a standing pillar, but worth knowing about: on one edge
+(`opa-gateway -> opa`) the plain Docker network path was replaced with
+an identity-gated overlay ([OpenZiti](https://openziti.io/)) — see
+[components/openziti.md](components/openziti.md) and
+[05-microseg-identity-overlay.md](05-microseg-identity-overlay.md).
 
 See [01-diagrama.md](01-diagrama.md) for the topology and request-flow
 diagrams — useful to have open while reading the rest of these docs. See

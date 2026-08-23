@@ -80,6 +80,11 @@ JSON `input` document to `/v1/data/<package>/<rule>` and get back
 Traefik or parses an HTTP request; it only ever sees the clean `input`
 document `opa-gateway` builds for it.
 
+OPA itself is unaware of *how* `opa-gateway` reaches it — that detail
+changed (from a direct Docker-network hop to an identity-gated overlay)
+without a single line of `opa/policies/authz.rego` or OPA's own service
+definition needing to change. See [openziti.md](openziti.md).
+
 ## Hot reload with `--watch`
 
 The `opa` service in `docker-compose.yml` runs with `--watch`, pointed at

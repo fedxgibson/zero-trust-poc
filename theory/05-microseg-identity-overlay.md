@@ -72,9 +72,10 @@ structure than raw WireGuard:
 - **Enrollment**: a one-time process where an identity redeems a JWT
   issued by the controller and receives a cryptographic identity (keys +
   certificate) in return — conceptually similar to how Keycloak issues an
-  identity token after login (see [keycloak.md](keycloak.md)), except this
-  identity lives at the *network* layer instead of the application layer,
-  and is checked before a connection is even established, not after.
+  identity token after login (see [components/keycloak.md](components/keycloak.md)),
+  except this identity lives at the *network* layer instead of the
+  application layer, and is checked before a connection is even
+  established, not after.
 - **Services, not IP:port.** Backends are exposed as named services
   bound to identities through policy — "identity `opa-gateway` may dial
   service `opa-decision-api`" — completely decoupled from what subnet or
@@ -99,19 +100,66 @@ architectural commitment than anything covered in the previous two
 documents — it's not a tweak to `docker-compose.yml`, it's a different
 network model altogether.
 
-## Why this is (well) out of scope for this PoC
+## Implemented in this repo, on one edge
 
-Standing up either of these for real means running a controller, an
-enrollment/identity lifecycle, and — for OpenZiti — router
-infrastructure, none of which has an equivalent already present in this
-project. It's a legitimate, serious answer to "how do I get true
-Zero Trust networking," and it's exactly the model used by organizations
-that have gotten rid of the traditional VPN/firewall perimeter entirely
-— but it's a genuine infrastructure investment, not something to bolt
-onto a single-host Docker Compose PoC. The right point to reach for it is
-when services genuinely need to live in different networks, clouds, or
-trust domains and still enforce consistent, identity-based reachability
-— not when everything still fits comfortably on one Docker host.
+> For the component-level detail (fundamentals, exact mechanism, gotchas
+> found while building it), see
+> [components/openziti.md](components/openziti.md). What follows here is
+> the short version.
+
+Standing up either of these for a *whole* topology means running a
+controller, an enrollment/identity lifecycle, and — for OpenZiti — router
+infrastructure for every service. That's genuinely too much to bolt onto
+a 7-service PoC wholesale. But scoped to a single edge, it's buildable —
+and this repo actually does it, on `opa-gateway -> opa` (the same edge
+used as the running example throughout this document):
+
+- `ziti-controller` (`docker-compose.yml`) — the OpenZiti "quickstart"
+  all-in-one image, running a controller **and** an embedded router
+  (`quickstart-router`) in one container. Reachable at `localhost:1280`
+  (API + the ZAC web console).
+- `opa` was moved off the shared `ztna` network onto its own `net-opa`
+  network, shared only with `ziti-controller`. No other container has a
+  network path to `opa:8181` anymore — not "denied," genuinely
+  unresolvable (`wget: bad address 'opa:8181'` from any `ztna` container).
+- `ziti-router-opa-gateway` — a second router, in `ZITI_ROUTER_MODE=tproxy`,
+  enrolled with its own identity (`opa-gateway-router`) granted the
+  `opa.clients` dial role. `opa-gateway` runs with `network_mode:
+  "service:ziti-router-opa-gateway"`, sharing that sidecar's network
+  namespace entirely — which is what makes its outbound traffic subject
+  to the sidecar's TPROXY interception.
+- A Ziti **service** (`opa-svc`) binds an `intercept.v1` config
+  (`opa.internal:8181`, what `opa-gateway` actually dials) to a
+  `host.v1` config (`opa:8181`, the real address, resolved from inside
+  the controller container via plain Docker DNS on `net-opa`) — plus
+  Dial/Bind `service-policy` objects tying `opa.clients`/`opa.servers`
+  role-attributes to that service. `opa-gateway`'s own `OPA_URL`
+  environment variable points at `http://opa.internal:8181/...` — an
+  address that only resolves *inside* the tproxy sidecar's DNS, backed
+  by nothing in ordinary Docker DNS at all.
+- Traefik's `opa-forwardauth` middleware
+  (`traefik/dynamic.yml`) had to change its target from
+  `opa-gateway:4181` to `ziti-router-opa-gateway:4181` — once
+  `opa-gateway` gave up its own network identity for the sidecar's, that
+  became the only way to reach it.
+
+Verified end to end in a browser: login as `bob`, `/public` still
+returns `200` (through Traefik → oauth2-proxy → the tproxy sidecar →
+`opa-gateway` → `opa.internal:8181` → the overlay → `opa:8181`), and
+`/sensitive` still correctly returns `403 Forbidden by policy` — the
+whole PEP/PDP chain from [00-zero-trust.md](00-zero-trust.md) keeps
+working unchanged, it's just that one hop now runs over a dark,
+identity-gated network instead of the shared Docker bridge.
+
+**What this PoC's implementation intentionally skips**, compared to a
+real deployment: WireGuard (only OpenZiti was built), enrolling `opa`
+itself with its own Ziti identity rather than reusing the controller's
+built-in `quickstart-router` for hosting, and any policy finer than "can
+dial / can bind" (no per-path or per-method rules at the overlay layer —
+that's still OPA's job, one layer up). Reaching for this pattern on the
+*rest* of the topology, not just one edge, is exactly the "genuine
+infrastructure investment" described below — one edge was enough to
+prove the mechanism without rebuilding the whole PoC around it.
 
 ## Trade-offs, summarized
 

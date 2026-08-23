@@ -71,7 +71,12 @@ http:
 
     opa-forwardauth:
       forwardAuth:
-        address: "http://opa-gateway:4181/authorize"
+        # opa-gateway comparte el namespace de red de su sidecar Ziti
+        # (network_mode: service:ziti-router-opa-gateway en
+        # docker-compose.yml) y ya no tiene su propia identidad de red
+        # -- por eso se llama por el nombre del sidecar, no por
+        # "opa-gateway". Ver conceptos/05-microseg-identity-overlay.md.
+        address: "http://ziti-router-opa-gateway:4181/authorize"
 
   services:
     keycloak:

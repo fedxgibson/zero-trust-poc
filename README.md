@@ -6,6 +6,9 @@ PEP (Policy Enforcement Point), PDP (Policy Decision Point) y recursos
 protegidos — con verificación explícita y consciente del contexto en cada
 request, no sólo al iniciar sesión.
 
+Para la teoría detrás de cada pieza (por qué es necesaria, fundamentos,
+diagramas), ver [theory/00-zero-trust.md](theory/00-zero-trust.md).
+
 ## Componentes
 
 | Plano                        | Componente                                | Rol                                                              |
@@ -116,6 +119,58 @@ Dashboard de Traefik (rutas/middlewares activos): `http://localhost:8081`.
 Consola admin de Keycloak: `http://auth.localhost` → `/admin` (`admin` /
 `admin`, ver `.env`).
 
+## Overlay de identidad sobre `opa-gateway → opa` (OpenZiti)
+
+Experimento de micro-segmentación por identidad de red (ver
+[theory/05-microseg-identity-overlay.md](theory/05-microseg-identity-overlay.md))
+sobre una sola arista: `opa` salió de la red compartida `ztna` y sólo es
+alcanzable a través de un overlay [OpenZiti](https://openziti.io/) — sin
+identidad válida, `opa:8181` no es "acceso denegado", directamente no
+resuelve.
+
+**Verificar que el camino viejo está muerto** (desde cualquier contenedor
+de `ztna`, `opa` ya no existe como nombre):
+
+```bash
+docker compose exec traefik wget -qO- http://opa:8181/health
+# wget: bad address 'opa:8181'
+```
+
+**Verificar que el camino nuevo funciona** (llamando directo al
+endpoint de `opa-gateway`, ahora sólo alcanzable por el nombre de su
+sidecar tproxy — ver por qué en `traefik/dynamic.yml`):
+
+```bash
+docker compose exec traefik wget -qO- \
+  --header="X-Auth-Request-User: bob" \
+  --header="X-Auth-Request-Groups: public-users" \
+  --header="X-Forwarded-Method: GET" \
+  --header="X-Forwarded-Uri: /public/" \
+  http://ziti-router-opa-gateway:4181/authorize -S
+# HTTP/1.1 200 OK
+```
+
+Consola web de administración de Ziti (ZAC): `http://localhost:1280/zac/`
+(`admin` / `admin`, ver `.env`).
+
+**Gotcha de reproducibilidad:** `ziti-router-opa-gateway` se enrola una
+única vez contra el controller usando `ZITI_OPA_GATEWAY_ENROLL_TOKEN`
+(`.env`) — un JWT de un solo uso que expira. Una vez enrolado, la
+identidad queda persistida en el volumen `ziti_router_opa_gateway` y los
+reinicios normales (`docker compose restart`, `up -d`) la reusan sin
+problema. Pero si hacés `docker compose down -v` (borra volúmenes) vas a
+necesitar generar un token nuevo:
+
+```bash
+docker compose exec ziti-controller ziti edge login ziti-controller:1280 -y -u admin -p admin
+docker compose exec ziti-controller ziti edge delete edge-router opa-gateway-router
+docker compose exec ziti-controller ziti edge create edge-router "opa-gateway-router" \
+  --jwt-output-file=/home/ziggy/opa-gateway-router.jwt --tunneler-enabled
+docker compose exec ziti-controller ziti edge update identity opa-gateway-router --role-attributes=opa.clients
+docker compose cp ziti-controller:/home/ziggy/opa-gateway-router.jwt ./opa-gateway-router.jwt
+# pegar el contenido en ZITI_OPA_GATEWAY_ENROLL_TOKEN en .env, borrar el archivo
+```
+
 ## Qué NO es este PoC (y cómo extenderlo)
 
 Esto es una prueba de concepto para validar el patrón, no un despliegue
@@ -141,11 +196,14 @@ cerrarlas:
   Para verificación continua real, esos logs (incluidas las decisiones de
   OPA, con `decision_logs`) deberían ir a algo tipo Loki+Grafana o
   Elastic, con alertas sobre denegaciones anómalas.
-- **Micro-segmentación de red mínima.** Todos los contenedores comparten
-  una única red Docker. Un paso siguiente natural es una red por función
-  (o un overlay tipo [OpenZiti](https://openziti.io/) o WireGuard) para
-  que ni siquiera exista ruta de red entre, por ejemplo, `app-sensitive` y
-  `oauth2-proxy`.
+- **Micro-segmentación de red mínima, parcial.** La mayoría de los
+  contenedores todavía comparten la red `ztna` (p. ej. no hay nada que
+  impida a `app-sensitive` intentar alcanzar a `oauth2-proxy` a nivel de
+  red). Se probó, sobre una sola arista (`opa-gateway → opa`), un overlay
+  de identidad completo con [OpenZiti](https://openziti.io/) — ver la
+  sección de arriba y [theory/05-microseg-identity-overlay.md](theory/05-microseg-identity-overlay.md).
+  Extender ese patrón al resto de las aristas es el paso siguiente
+  natural, no algo ya resuelto acá.
 
 ## Advertencias de seguridad (PoC, no producción)
 
@@ -155,3 +213,8 @@ cerrarlas:
   8081.
 - `sslRequired: none` en el realm de Keycloak sólo tiene sentido para
   localhost.
+- El controller de Ziti corre con `ZITI_PWD=admin` y publica su consola
+  de administración (ZAC) sin restricciones en `localhost:1280`.
+- El JWT de enrolamiento del router de `opa-gateway` vive en texto plano
+  en `.env` (es de un solo uso y expira, pero no reutilizar el patrón
+  fuera de este PoC).

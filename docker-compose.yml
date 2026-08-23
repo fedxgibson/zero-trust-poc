@@ -1,6 +1,18 @@
 networks:
   ztna:
     driver: bridge
+  # Red dedicada de opa: en el estado final de este experimento, sólo el
+  # controller/router de Ziti va a poder alcanzar a opa acá. Por ahora,
+  # durante la construcción, opa queda dual-homed (ztna + net-opa) para no
+  # cortar el flujo existente mientras se arma el overlay.
+  net-opa:
+    driver: bridge
+
+volumes:
+  ziti_home:
+    driver: local
+  ziti_router_opa_gateway:
+    driver: local
 
 services:
   # ---------------------------------------------------------------------
@@ -118,18 +130,124 @@ services:
     volumes:
       - ./opa/policies:/policies:ro
     networks:
+      # Sólo net-opa: opa dejó de estar en la red compartida "ztna". El
+      # único camino de red hacia opa:8181 ahora es a través del overlay
+      # Ziti (controller/router en net-opa -> opa-svc -> el sidecar
+      # tproxy de opa-gateway). Nadie más en ztna puede alcanzarlo, ni
+      # siquiera por accidente.
+      - net-opa
+
+  # ---------------------------------------------------------------------
+  # Overlay de identidad (OpenZiti) — experimento sobre la arista
+  # opa-gateway -> opa. Controller + router "quickstart" en un solo
+  # contenedor. Ver theory/05-microseg-identity-overlay.md y
+  # theory/components/openziti.md.
+  # ---------------------------------------------------------------------
+  ziti-init:
+    # El volumen nombrado nace de root; "ziggy" (uid 1000, el usuario con
+    # el que corre el controller) necesita poder escribir ahí.
+    image: busybox
+    command: chown -Rc 1000 /home/ziggy
+    user: root
+    network_mode: "none" # no necesita red, es sólo un chown
+    volumes:
+      - ziti_home:/home/ziggy
+
+  ziti-controller:
+    image: docker.io/openziti/ziti-controller:latest
+    restart: unless-stopped
+    user: "1000"
+    entrypoint:
+      - bash
+      - -euc
+      - |
+        ZITI_CMD+=" --ctrl-address ${ZITI_CTRL_ADVERTISED_ADDRESS:-ziti-controller}"\
+        " --ctrl-port ${ZITI_CTRL_ADVERTISED_PORT:-1280}"\
+        " --router-address ${ZITI_ROUTER_ADVERTISED_ADDRESS:-ziti-controller}"\
+        " --router-port ${ZITI_ROUTER_PORT:-3022}"\
+        " --password ${ZITI_PWD:-admin}"
+        exec ziti "$${@}" $${ZITI_CMD}
+    command: ["--", "edge", "quickstart", "--home", "/home/ziggy/quickstart"]
+    environment:
+      PFXLOG_NO_JSON: "true"
+      ZITI_ROUTER_NAME: quickstart-router
+      ZITI_PWD: admin # PoC only, ver advertencias de seguridad del README
+    volumes:
+      - ziti_home:/home/ziggy
+    networks:
       - ztna
+      - net-opa
+    ports:
+      - "1280:1280" # API de control + consola ZAC, PoC only
+      - "3022:3022" # data-plane del router embebido
+    depends_on:
+      ziti-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "ziti", "agent", "stats"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+
+  # Sidecar dialer: intercepta transparentemente (tproxy) el tráfico
+  # saliente de opa-gateway y lo enruta por el overlay Ziti en vez de por
+  # el bridge de Docker. opa-gateway comparte su namespace de red (ver
+  # más abajo), así que toda su config de red vive acá.
+  ziti-router-opa-gateway:
+    image: docker.io/openziti/ziti-router:latest
+    restart: unless-stopped
+    user: root # requerido para las reglas TPROXY
+    cap_add:
+      - NET_ADMIN # requerido para crear las reglas TPROXY
+    dns:
+      - 127.0.0.1 # resolver Ziti embebido del propio router (opa.internal)
+      - 127.0.0.11 # DNS interno de Docker (para todo lo que no es Ziti, ej. Traefik llamando a este mismo contenedor)
+      - 1.1.1.1 # resolver público de respaldo
+    environment:
+      ZITI_CTRL_ADVERTISED_ADDRESS: ziti-controller
+      ZITI_CTRL_ADVERTISED_PORT: "1280"
+      ZITI_ENROLL_TOKEN: ${ZITI_OPA_GATEWAY_ENROLL_TOKEN}
+      ZITI_ROUTER_ADVERTISED_ADDRESS: ziti-router-opa-gateway
+      ZITI_ROUTER_MODE: tproxy
+      ZITI_BOOTSTRAP: "true"
+      ZITI_BOOTSTRAP_CONFIG: "true"
+      ZITI_BOOTSTRAP_ENROLLMENT: "true"
+      ZITI_AUTO_RENEW_CERTS: "true"
+      ZITI_ROUTER_TYPE: edge
+    command: run config.yml
+    volumes:
+      - ziti_router_opa_gateway:/ziti-router
+    networks:
+      - ztna # para que Traefik siga alcanzando a opa-gateway (ver dynamic.yml) y para llegar al controller
+    depends_on:
+      ziti-controller:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "ziti", "agent", "stats"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
 
   # Adaptador forwardAuth (Traefik) <-> API de decisión (OPA).
+  #
+  # network_mode: comparte el namespace de red del sidecar tproxy de
+  # arriba a propósito — es lo que hace que su tráfico saliente quede
+  # transparentemente interceptado por Ziti. Por eso no tiene "networks:"
+  # ni "ports:" propios: toda su identidad de red es la del sidecar.
   opa-gateway:
     build: ./opa-gateway
     restart: unless-stopped
     environment:
-      OPA_URL: http://opa:8181/v1/data/authz/allow
-    networks:
-      - ztna
+      # opa.internal es la dirección "intercept.v1" del servicio Ziti, no
+      # la dirección real de opa (opa:8181) — ese es justamente el punto:
+      # opa-gateway ya no conoce ni puede alcanzar la dirección real.
+      OPA_URL: http://opa.internal:8181/v1/data/authz/allow
+    network_mode: "service:ziti-router-opa-gateway"
     depends_on:
-      - opa
+      ziti-router-opa-gateway:
+        condition: service_healthy
 
   # ---------------------------------------------------------------------
   # Recursos protegidos de ejemplo, con distinta sensibilidad.

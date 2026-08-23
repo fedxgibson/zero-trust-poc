@@ -2,7 +2,7 @@
 
 > For a deeper, line-by-line walkthrough of the `oauth2-forwardauth`
 > middleware block and exactly why Keycloak alone isn't enough, see
-> [02-faq-oauth2-proxy.md](02-faq-oauth2-proxy.md).
+> [../02-faq-oauth2-proxy.md](../02-faq-oauth2-proxy.md).
 
 ## What it is
 
@@ -58,7 +58,7 @@ cookie on `auth.localhost`). Closing only oauth2-proxy's cookie
 request login again, Keycloak silently re-authenticates you as the same
 user because it still has an active session. To test as a different user
 you need to close both sessions (see the "Testing" section of the
-[README](../README.md)).
+[README](../../README.md)).
 
 ## Why "forward auth" and not a full "reverse proxy"
 

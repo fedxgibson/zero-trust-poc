@@ -1,7 +1,8 @@
 # FAQ: Why oauth2-proxy, and how `forwardAuth` actually works
 
 This is a deeper dive into two questions that come up naturally once you've
-read [oauth2-proxy.md](oauth2-proxy.md) and [traefik.md](traefik.md): why
+read [components/oauth2-proxy.md](components/oauth2-proxy.md) and
+[components/traefik.md](components/traefik.md): why
 can't Traefik just talk to Keycloak directly, and what exactly happens,
 header by header, in the `oauth2-forwardauth` middleware block.
 

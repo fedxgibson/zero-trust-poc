@@ -1,0 +1,12 @@
+# Secretos reales de runtime -- el repo trae .env.example con valores de
+# demo; ver "Levantar el PoC" en README.md.
+.env
+
+# Cache de permisos local de Claude Code (no aporta nada a otro clon).
+.claude/settings.local.json
+
+# Restos de flujos manuales/de setup (ver ziti-setup.sh y la sección
+# "Overlay de identidad" del README) si alguien olvida borrarlos.
+opa-gateway-router.jwt
+
+.DS_Store

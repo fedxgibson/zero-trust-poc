@@ -74,8 +74,27 @@ host Docker.
 
 ```bash
 cd /Users/user/Documents/dev/zero-trust
-docker compose up --build
+cp .env.example .env
+docker compose up -d ziti-controller
+docker compose ps ziti-controller   # esperar a que diga "healthy"
+./ziti-setup.sh                     # ver la salida: imprime un JWT
 ```
+
+Pegá el JWT que imprimió `ziti-setup.sh` en `ZITI_OPA_GATEWAY_ENROLL_TOKEN`
+dentro de `.env`, borrá `./opa-gateway-router.jwt`, y recién ahí:
+
+```bash
+docker compose up -d --build
+```
+
+**Importante:** este paso de Ziti no es opcional, aunque el overlay en sí
+sea un experimento acotado a una sola arista — `opa-gateway` depende en
+serio de `ziti-router-opa-gateway` (comparte su red vía `network_mode`),
+así que sin esto **ni `/public` ni `/sensitive` van a responder**. Es una
+tensión real de este diseño: en cuanto el overlay quedó conectado, dejó
+de ser "opcional" para pasar a ser parte del camino crítico. Ver
+[theory/components/openziti.md](theory/components/openziti.md) para el
+porqué del mecanismo, y la sección de abajo para más detalle del overlay.
 
 Esperá a que Keycloak reporte `healthy` (`docker compose ps`) antes de
 probar — oauth2-proxy hace *OIDC discovery* al arrancar y falla si Keycloak
@@ -128,6 +147,24 @@ alcanzable a través de un overlay [OpenZiti](https://openziti.io/) — sin
 identidad válida, `opa:8181` no es "acceso denegado", directamente no
 resuelve.
 
+**Configurar el overlay (primera vez, o después de un `down -v`):**
+
+```bash
+docker compose up -d ziti-controller
+docker compose ps ziti-controller   # esperar a que diga "healthy"
+./ziti-setup.sh                     # crea configs, service, políticas y el router de opa-gateway
+# pegar el JWT que imprime en ZITI_OPA_GATEWAY_ENROLL_TOKEN (.env), borrar ./opa-gateway-router.jwt
+docker compose up -d
+```
+
+`ziti-setup.sh` corre exactamente los comandos descriptos en
+[theory/components/openziti.md](theory/components/openziti.md) — configs
+`intercept.v1`/`host.v1`, el service `opa-svc`, las políticas dial/bind,
+y la identidad de router para el sidecar de `opa-gateway`. Es idempotente
+sólo en el sentido de "para un controller vacío" — si el service u otras
+políticas ya existen, va a fallar con un error de nombre duplicado (que
+está bien: significa que ya está configurado).
+
 **Verificar que el camino viejo está muerto** (desde cualquier contenedor
 de `ztna`, `opa` ya no existe como nombre):
 
@@ -158,18 +195,23 @@ Consola web de administración de Ziti (ZAC): `http://localhost:1280/zac/`
 (`.env`) — un JWT de un solo uso que expira. Una vez enrolado, la
 identidad queda persistida en el volumen `ziti_router_opa_gateway` y los
 reinicios normales (`docker compose restart`, `up -d`) la reusan sin
-problema. Pero si hacés `docker compose down -v` (borra volúmenes) vas a
-necesitar generar un token nuevo:
+problema.
 
-```bash
-docker compose exec ziti-controller ziti edge login ziti-controller:1280 -y -u admin -p admin
-docker compose exec ziti-controller ziti edge delete edge-router opa-gateway-router
-docker compose exec ziti-controller ziti edge create edge-router "opa-gateway-router" \
-  --jwt-output-file=/home/ziggy/opa-gateway-router.jwt --tunneler-enabled
-docker compose exec ziti-controller ziti edge update identity opa-gateway-router --role-attributes=opa.clients
-docker compose cp ziti-controller:/home/ziggy/opa-gateway-router.jwt ./opa-gateway-router.jwt
-# pegar el contenido en ZITI_OPA_GATEWAY_ENROLL_TOKEN en .env, borrar el archivo
-```
+- Si hacés `docker compose down -v` (borra volúmenes, incluido el estado
+  del controller): volvé a correr `./ziti-setup.sh` desde cero, como en
+  "Configurar el overlay" más arriba.
+- Si sólo el JWT expiró antes de usarse (el controller sigue teniendo el
+  service/políticas configurados, sólo hace falta un token nuevo):
+
+  ```bash
+  docker compose exec ziti-controller ziti edge login ziti-controller:1280 -y -u admin -p admin
+  docker compose exec ziti-controller ziti edge delete edge-router opa-gateway-router
+  docker compose exec ziti-controller ziti edge create edge-router "opa-gateway-router" \
+    --jwt-output-file=/home/ziggy/opa-gateway-router.jwt --tunneler-enabled
+  docker compose exec ziti-controller ziti edge update identity opa-gateway-router --role-attributes=opa.clients
+  docker compose cp ziti-controller:/home/ziggy/opa-gateway-router.jwt ./opa-gateway-router.jwt
+  # pegar el contenido en ZITI_OPA_GATEWAY_ENROLL_TOKEN en .env, borrar el archivo
+  ```
 
 ## Qué NO es este PoC (y cómo extenderlo)
 
